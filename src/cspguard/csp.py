@@ -71,9 +71,12 @@ def tokenize_policy(header):
             if not text:
                 continue
             pieces = text.split()
-            name = pieces[0]
+            name = pieces[0].lower()
             if not NAME.match(name):
                 _fail()
+            if name in directives:
+                # Duplicate directives are case-insensitive; the first wins.
+                continue
             tokens = list(pieces[1:])
             directives[name] = tokens
         if not directives:
@@ -129,14 +132,20 @@ def build_lists(tokenized):
         lists = {}
         for name, tokens in directives.items():
             sources = []
+            has_none = False
             for token in tokens:
+                if token == "'none'":
+                    has_none = True
+                    continue
                 normalized = _normalize_source(token)
                 if normalized is None:
                     invalid += 1
                     continue
                 if normalized not in sources:
                     sources.append(normalized)
-            if "'none'" in tokens and len(tokens) == 1:
+            # "'none'" is exclusive: alone it yields an empty list, and mixed
+            # with any other source it invalidates the whole directive.
+            if has_none:
                 sources = []
             lists[name] = sources
         policies.append(lists)
@@ -153,7 +162,12 @@ def build_lists(tokenized):
 def _same_origin(page, canonical):
     if not isinstance(page, str) or "://" not in page:
         return False
-    return page.lower().rstrip("/") == canonical
+    page = page.strip().lower()
+    scheme, rest = page.split("://", 1)
+    if scheme != "https":
+        return False
+    authority = re.split(r"[/?#]", rest, 1)[0]
+    return "https://" + authority == canonical
 
 
 def _match_url(sources, url, page):
@@ -182,7 +196,8 @@ def _match_url(sources, url, page):
             continue
         if source.startswith("*."):
             suffix = source[2:]
-            if host == suffix or host.endswith("." + suffix):
+            # A wildcard host authorizes any depth of subdomains, never the apex.
+            if host.endswith("." + suffix):
                 return True
             continue
         if source.startswith("https://"):
@@ -199,28 +214,36 @@ def _evaluate_policy(lists, request):
         name = "default-src"
         sources = lists["default-src"]
     else:
-        return {"allowed": True, "reason": "no_directive", "directive": None}
+        # Neither script-src nor default-src exists: no script may run.
+        return {"allowed": False, "reason": "no_directive", "directive": None}
     if not sources:
         return {"allowed": False, "reason": "empty_source_list", "directive": name}
     nonces = [source[6:] for source in sources if source.startswith("nonce-")]
     hashes = [source[7:] for source in sources if source.startswith("sha256-")]
     strict = "'strict-dynamic'" in sources
+    has_unsafe_inline = "'unsafe-inline'" in sources
     nonce = request["nonce"]
-    if nonce is not None:
+    if nonce is not None and nonces:
         for value in nonces:
-            if value.lower() == nonce.lower():
+            # The nonce must match the page's value byte for byte.
+            if value == nonce:
                 return {"allowed": True, "reason": "nonce", "directive": name}
     if request["kind"] == "inline":
         content = request["content"]
         if content is not None and hashes:
             digest = base64.b64encode(hashlib.sha256(content.encode("utf-8")).digest()).decode("ascii")
             for value in hashes:
-                if value.rstrip("=") == digest.rstrip("="):
+                # Standard base64 with padding, compared verbatim.
+                if value == digest:
                     return {"allowed": True, "reason": "hash", "directive": name}
-        if "'unsafe-inline'" in sources:
+        # A nonce or hash anywhere in the directive disables 'unsafe-inline';
+        # 'strict-dynamic' likewise leaves only nonce/hash for inline scripts.
+        if has_unsafe_inline and not nonces and not hashes and not strict:
             return {"allowed": True, "reason": "unsafe_inline", "directive": name}
         return {"allowed": False, "reason": "inline_blocked", "directive": name}
-    if strict and request["kind"] == "inline":
+    if strict:
+        # With 'strict-dynamic' host/scheme sources no longer authorize scripts;
+        # only nonces and hashes can.
         return {"allowed": False, "reason": "host_source_ignored", "directive": name}
     if _match_url(sources, request["url"], request["page"]):
         return {"allowed": True, "reason": "host_source", "directive": name}
@@ -255,7 +278,7 @@ def enforce(evaluated, mode):
     verdicts = evaluated["verdicts"]
     if not verdicts:
         _fail()
-    blocking = [verdict for verdict in verdicts[:1] if not verdict["allowed"]]
+    blocking = [verdict for verdict in verdicts if not verdict["allowed"]]
     if blocking:
         state = "monitored" if mode == "report-only" else "blocked"
         return {
